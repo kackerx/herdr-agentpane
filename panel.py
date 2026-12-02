@@ -159,6 +159,7 @@ def find_session():
     return None
 
 
+KIND_HEX = {"claude": "DD6A46", "agy": "B4B571", "gemini": "B4B571", "codex": "6380FF"}  # 卡片右上角的 agent 类型: 各家自己的品牌色
 FOREIGN = ("codex", "agy", "gemini")  # 这些 agent 的 pane 也能开面板: 只读地列它们会读的说明文件 / MCP / 插件 / skill, 外加 Agents 页
 
 
@@ -397,7 +398,7 @@ class Model:
             s = find_session()
             if not s and self.agent in FOREIGN and self.pane_cwd:
                 self.sid, self.sess = None, None
-                t = EARLY.get("terminal_title_stripped") or ""  # 和 Agents 卡片同一个名字: 标题还是 shell 提示符 (agy 不改标题) 就用 "agent · pane"
+                t = (EARLY.get("tokens") or {}).get("name") or (EARLY.get("terminal_title_stripped") or "").split(" | ")[0]  # 和 Agents 卡片同一个名字: 标题还是 shell 提示符 (agy 不改标题) 就用 "agent · pane"
                 self.set(dict(foreign_snap(self.agent, self.pane_cwd, f"{self.agent} · {TARGET}" if not t or re.match(r"^\S+@\S+:", t) else t), agents=self.agents))
                 self.nosess = None
                 return
@@ -755,7 +756,12 @@ def theme_blue():
             m = re.search(r'^\s*blue\s*=\s*"#([0-9a-fA-F]{6})"', f.read(), re.M)  # ponytail: 只认 [theme.custom] 的 blue; 换了别的内置主题仍按 catppuccin 的蓝
     except OSError:
         m = None
-    rgb = [int((m.group(1) if m else "89b4fa")[i:i + 2], 16) for i in (0, 2, 4)]
+    return near256(m.group(1) if m else "89b4fa")
+
+
+def near256(hexrgb):
+    """#rrggbb → 最近的 xterm 256 色号 (curses 的颜色对只能用色号)"""
+    rgb = [int(hexrgb[i:i + 2], 16) for i in (0, 2, 4)]
     lv = (0, 95, 135, 175, 215, 255)
     pal = {16 + 36 * a + 6 * b + c: (lv[a], lv[b], lv[c]) for a in range(6) for b in range(6) for c in range(6)}
     pal.update({232 + i: (8 + 10 * i,) * 3 for i in range(24)})
@@ -776,8 +782,12 @@ def main(scr):
         curses.init_pair(8, 252, 239)
         curses.init_pair(9, 239, -1)
         PILL_ON, PILL_ON_CAP, PILL, PILL_CAP = (curses.color_pair(i) for i in range(6, 10))
+        for i, hx in enumerate(KIND_HEX.values(), 10):
+            curses.init_pair(i, near256(hx), -1)
+        KIND = {k: curses.color_pair(i) for i, k in enumerate(KIND_HEX, 10)}
     else:
         PILL_ON, PILL_ON_CAP, PILL, PILL_CAP = curses.A_REVERSE | ORANGE, ORANGE, curses.A_REVERSE, 0
+        KIND = {}
     # 系统自带的 ncurses 6.0 (2015) 是 mouse v1: 没有 BUTTON5, 滚轮往下报成 REPORT_MOUSE_POSITION, 不放进 mask 就整个丢掉 (只能往上滚的原因)。
     # 终端只开了 1000 模式 (按键事件, 不报移动), 所以这个位只会是滚轮下
     curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
@@ -1038,7 +1048,7 @@ def main(scr):
             kind_, bg_ = r.get("kind") or "claude", " bg" if r["bg"] else ""  # 右上角: agent 类型 (claude / codex / pi…), 后台的再加 bg
             tag = kind_ + bg_
             put(y + 1, x0, (("▲ " if r["pinned"] else "") + r["name"])[:max(1, room - len(tag) - 1)], curses.A_BOLD | (ORANGE if on else 0))
-            put(y + 1, wid - 2 - len(tag), kind_, CYAN if kind_ != "claude" else curses.A_DIM)
+            put(y + 1, wid - 2 - len(tag), kind_, KIND.get(kind_, CYAN))
             if bg_:
                 put(y + 1, wid - 2 - len(bg_), bg_, curses.A_BOLD | ORANGE)
             fit = lambda t, n: t if len(t) <= n else t[:max(0, n - 1)] + "…"  # 超出卡片右框的从尾巴截

@@ -258,7 +258,8 @@ def codex_jobs(owners, sids={}, workspace=None):
         own = own or {"name": "", "sid": None, "cwd": ""}
         cwd = os.path.realpath(f"/proc/{pid}/cwd") if os.path.isdir(f"/proc/{pid}") else own["cwd"]  # macOS 没有 /proc, 退到派它的会话的目录
         mm = re.search(r"\s(?:-m|--model)[ =](\S+)", args)
-        r = dict(id=pid, sid=None, cwd=cwd, bg=False, status="working", model=mm.group(1) if mm else "", ctx=-1, role="",
+        me = re.search(r"model_reasoning_effort=['\"]?(\w+)", args)
+        r = dict(id=pid, sid=None, cwd=cwd, bg=False, status="working", model=(mm.group(1) if mm else "") + (f"·{me.group(1)}" if me else ""), ctx=-1, role="",
                  pane=None, tab=None, via=own["name"], owner_sid=own["sid"])
         if x:
             mc = re.search(r"--cwd\s+(\S+)", rest)
@@ -321,6 +322,54 @@ def env_of(pid, key):
     return next((e.split("=", 1)[1] for e in env if e.startswith(key + "=")), "")
 
 
+_cx = {}
+
+
+def codex_stats(sid):
+    """codex 会话 → (模型·档位, 上下文 %): 读它的 rollout (~/.codex/sessions/**/rollout-*-<id>.jsonl) 尾巴上最后一条
+    turn_context (model / effort) 和 token_count (上一轮输入 / 窗口)。按 mtime 缓存"""
+    p = next(iter(glob.glob(os.path.join(HOME, f".codex/sessions/*/*/*/rollout-*-{sid}.jsonl")))) if sid else ""
+    try:
+        mt = os.path.getmtime(p)
+        if _cx.get(p, (None,))[0] == mt:
+            return _cx[p][1]
+        with open(p, "rb") as f:
+            f.seek(max(0, os.path.getsize(p) - 1048576))
+            tail = f.read().splitlines()
+    except (OSError, StopIteration):
+        return "", -1
+    model, ctx = "", -1
+    for line in reversed(tail):
+        if not model and b'"type":"turn_context"' in line:
+            pl = json.loads(line).get("payload") or {}
+            model = (pl.get("model") or "") + (f"·{pl['effort']}" if pl.get("effort") else "")
+        elif ctx < 0 and b'"type":"token_count"' in line:
+            info = (json.loads(line).get("payload") or {}).get("info") or {}
+            win, used = info.get("model_context_window"), (info.get("last_token_usage") or {}).get("input_tokens")
+            ctx = min(100, used * 100 // win) if win and used is not None else -1
+        if model and ctx >= 0:
+            break
+    _cx[p] = (mt, (model, ctx))
+    return model, ctx
+
+
+def codex_sid(pid, title):
+    """交互 codex 进程 → 会话 id: `codex resume <id>` 直接有; 否则按终端标题 ("<线程名> | <目录>") 去 session_index 里找同名线程 (取最后一条)"""
+    m = re.search(r"\bresume\s+([0-9a-f-]{36})", run("ps", "-o", "args=", "-p", str(pid)))
+    if m:
+        return m.group(1)
+    name = (title or "").split(" | ")[0]
+    sid = ""
+    try:
+        with open(os.path.join(HOME, ".codex/session_index.jsonl")) as f:
+            for ln in f:
+                if f'"thread_name":{json.dumps(name, ensure_ascii=False)}' in ln.replace(", ", ","):
+                    sid = json.loads(ln).get("id") or sid
+    except OSError:
+        pass
+    return sid
+
+
 def fetch(cwd, herdr_bin="herdr", workspace=None):
     """面板所在 herdr workspace 里的 agent + 不在 herdr pane 里的会话 (后台 / 别的终端里开的), 后者只要它的 worktree 是这个
     workspace 里某个 agent 的 worktree (或面板自己的), 或嵌在这些 worktree 目录里, 就算这个 workspace 的 (后台会话本身不属于任何 workspace)。
@@ -344,6 +393,8 @@ def fetch(cwd, herdr_bin="herdr", workspace=None):
         if tk.get("kind") == "bg":
             continue
         title = a.get("terminal_title_stripped") or ""
+        if a.get("agent") == "codex":  # codex 的标题是 "<线程名> | <目录>", 目录卡片上另有分支行, 只留线程名
+            title = title.split(" | ")[0]
         if re.match(r"^\S+@\S+:", title):  # 标题还是 shell 的 "user@host: ~/dir" (agy 不改标题): 不是名字, 用 "agent · pane"
             title = f"{a.get('agent') or 'agent'} · {a['pane_id']}"
         a["_name"] = tk.get("name") or title or a.get("agent") or a["pane_id"]
@@ -390,6 +441,11 @@ def fetch(cwd, herdr_bin="herdr", workspace=None):
         if tk.get("name") and tk["name"] != r["name"]:  # token 是别的会话报的 (见上), 模型/上下文不能用
             tk = {}
         r["model"], r["ctx"] = tk.get("model") or r["model"], pct(tk.get("ctx"))
+        if r["kind"] == "codex" and r.get("pane") and not r["model"]:  # 交互 codex 不往 herdr 报 token: 读它自己的 rollout
+            info = (json.loads(run(herdr_bin, "pane", "process-info", "--pane", r["pane"]) or "{}").get("result") or {}).get("process_info") or {}
+            pid = next((p.get("pid") for p in info.get("foreground_processes") or [] if "codex" in (p.get("name") or "")), None)
+            if pid:
+                r["model"], r["ctx"] = codex_stats(codex_sid(pid, (a or {}).get("terminal_title_stripped")))
         if not r["model"] or r["ctx"] < 0:
             m_, c_, role = transcript_stats(r["sid"], r["cwd"])
             r["model"], r["ctx"], r["role"] = r["model"] or m_, r["ctx"] if r["ctx"] >= 0 else c_, role
